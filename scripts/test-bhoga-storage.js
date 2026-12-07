@@ -110,6 +110,27 @@ assert.deepStrictEqual(storage.rows.find(r => r[0] === 'Dal'), ['Dal', 'Pantry',
 update({ ingredientName: 'Ghee', room: 'Pantry', sublocation: '', delta: 1 });
 assert.deepStrictEqual(storage.rows.filter(r => r[0] === 'Ghee'), [['Ghee', 'Pantry', '', 4, 5, 'kg']]);
 
+// Put-away marks the delivery the app picked (by timestamp), not the first one with that name.
+deliveries.rows.push(
+  ['2026-02-01T10:00:00.000Z', 'Dal', 'Grains', 5, 5, 'kg', 'delivered', 'user-2'],
+  [new Date('2026-02-02T10:00:00.000Z'), 'Dal', 'Grains', 2, 2, 'kg', 'delivered', 'user-3'] // Sheets may store a Date
+);
+const move = extra => ctx.bhogaMoveToStorage(Object.assign({ ingredient: 'Dal', room: 'Pantry', sublocation: '', unit: 'kg' }, extra));
+assert.strictEqual(move({ quantity: 2, timestamp: '2026-02-02T10:00:00.000Z' }).status, 'success');
+assert.deepStrictEqual(deliveries.rows.slice(-2).map(r => r[6]), ['delivered', 'stored']);
+assert.strictEqual(read().find(l => l.ingredientName === 'Dal').currentStock, 7);
+
+// Retrying a move that already went through is refused and adds nothing.
+assert.strictEqual(move({ quantity: 2, timestamp: '2026-02-02T10:00:00.000Z' }).status, 'error');
+assert.strictEqual(read().find(l => l.ingredientName === 'Dal').currentStock, 7);
+
+// Bad numbers are rejected without touching the sheet.
+assert.strictEqual(move({ quantity: null, timestamp: '2026-02-01T10:00:00.000Z' }).status, 'error');
+assert.strictEqual(move({ quantity: 'abc', timestamp: '2026-02-01T10:00:00.000Z' }).status, 'error');
+assert.strictEqual(ctx.bhogaUpdateStorageLocation({ ingredientName: 'Dal', room: 'Pantry', sublocation: '', delta: 'abc' }).status, 'error');
+assert.strictEqual(read().find(l => l.ingredientName === 'Dal').currentStock, 7);
+assert.strictEqual(deliveries.rows[deliveries.rows.length - 2][6], 'delivered');
+
 // Delete removes every row of the key, so no stale duplicate resurfaces.
 storage.rows.push(['Ghee', 'Pantry', '', 7, 'kg']);
 update({ ingredientName: 'Ghee', room: 'Pantry', sublocation: '', remove: true });

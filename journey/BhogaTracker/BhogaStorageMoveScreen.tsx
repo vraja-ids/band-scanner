@@ -248,6 +248,7 @@ const BhogaStorageMoveScreen: FC<Props> = ({ navigation }) => {
       const finalQty = parseFloat(customQty) || selectedItem.quantity;
 
       await bhogaSheetsService.moveToStorage({
+        timestamp: selectedItem.timestamp,
         ingredient: selectedItem.ingredient,
         room: selectedRoom,
         sublocation,
@@ -262,7 +263,7 @@ const BhogaStorageMoveScreen: FC<Props> = ({ navigation }) => {
       setSelectedItem(null);
       Alert.alert('Success', `Item moved to storage: ${finalQty} ${selectedItem.unit}`);
     } catch (error) {
-      Alert.alert('Error', 'Failed to move to storage');
+      Alert.alert('Error', error instanceof Error ? error.message : 'Failed to move to storage');
     }
   };
 

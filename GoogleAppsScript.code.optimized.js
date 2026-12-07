@@ -1131,6 +1131,11 @@ function bhogaUpsertStorageRow(sheet, op) {
   const unitIdx = col('Unit');
 
   const given = v => v !== undefined && v !== null;
+  ['delta', 'stock'].forEach(name => {
+    if (given(op[name]) && !isFinite(Number(op[name]))) {
+      throw new Error(name + ' must be a number, got ' + op[name]);
+    }
+  });
   const sublocation = op.sublocation || '';
   const fromKey = [
     given(op.matchIngredient) ? op.matchIngredient : op.ingredient,
@@ -1303,9 +1308,38 @@ function bhogaMoveToStorage(data) {
   try {
     const ss = getSpreadsheet();
 
+    const quantity = Number(data.quantity);
+    if (data.quantity === null || data.quantity === '' || !isFinite(quantity) || quantity <= 0) {
+      return createResponse('error', null, 'Quantity must be a number greater than 0.');
+    }
+
     const storageSheet = ss.getSheetByName('Storage Locations');
-    if (!storageSheet) {
-      return createResponse('error', null, 'Storage Locations sheet not found. Run bhogaInitializeSheet() first.');
+    const deliveriesSheet = ss.getSheetByName('Deliveries');
+    if (!storageSheet || !deliveriesSheet) {
+      return createResponse('error', null, 'Storage Locations / Deliveries sheet not found. Run bhogaInitializeSheet() first.');
+    }
+
+    // Find the delivery before writing anything: a retry of a move that already
+    // succeeded finds no 'delivered' row and is refused instead of adding stock twice.
+    const deliveryData = deliveriesSheet.getDataRange().getValues();
+    const statusIdx = deliveryData[0].indexOf('Status');
+    const ingredientIdx = deliveryData[0].indexOf('Ingredient');
+    const timestampIdx = deliveryData[0].indexOf('Timestamp');
+    // The app sends the delivery's timestamp; Sheets may hold it as a Date, so compare instants.
+    const sameTime = cell => data.timestamp === undefined ||
+      Math.abs(new Date(cell).getTime() - new Date(data.timestamp).getTime()) < 1000;
+
+    let deliveryRow = -1;
+    for (let i = 1; i < deliveryData.length; i++) {
+      if (deliveryData[i][statusIdx] === 'delivered' &&
+          String(deliveryData[i][ingredientIdx]) === String(data.ingredient) &&
+          sameTime(deliveryData[i][timestampIdx])) {
+        deliveryRow = i;
+        break;
+      }
+    }
+    if (deliveryRow === -1) {
+      return createResponse('error', null, 'This delivery is not waiting to be stored (already moved?). Refresh and try again.');
     }
 
     // Put-away adds to whatever is already on that shelf.
@@ -1314,26 +1348,10 @@ function bhogaMoveToStorage(data) {
       room: data.room,
       sublocation: data.sublocation,
       unit: data.unit,
-      delta: data.quantity
+      delta: quantity
     });
-
-    const deliveriesSheet = ss.getSheetByName('Deliveries');
-    if (!deliveriesSheet) {
-      return createResponse('error', null, 'Deliveries sheet not found.');
-    }
-
-    const deliveryData = deliveriesSheet.getDataRange().getValues();
-    const statusIdx = deliveryData[0].indexOf('Status');
-    const ingredientIdx = deliveryData[0].indexOf('Ingredient');
-
-    for (let i = 1; i < deliveryData.length; i++) {
-      if (deliveryData[i][statusIdx] === 'delivered' &&
-          String(deliveryData[i][ingredientIdx]) === String(data.ingredient)) {
-        // Only Status: the next column is UserID, which the old 2-cell write clobbered.
-        deliveriesSheet.getRange(i + 1, statusIdx + 1).setValue('stored');
-        break;
-      }
-    }
+    // Only Status: the next column is UserID, which the old 2-cell write clobbered.
+    deliveriesSheet.getRange(deliveryRow + 1, statusIdx + 1).setValue('stored');
 
     invalidateCache('bhoga_storage');
     invalidateCache('bhoga_deliveries');
