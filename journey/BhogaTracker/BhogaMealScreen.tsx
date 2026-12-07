@@ -62,7 +62,6 @@ const BhogaMealScreen: FC<Props> = ({ navigation, route }) => {
   const { mealId, mealName, mealData } = route.params as BhogaMealParams;
   const [isLoading, setIsLoading] = useState(false);
   const [menuItems, setMenuItems] = useState<MenuItemWithIngredients[]>([]);
-  const [storageLocations, setStorageLocations] = useState<StorageLocation[]>([]);
   const [userId, setUserId] = useState<string>('');
   const [showModal, setShowModal] = useState(false);
   const [modalType, setModalType] = useState<'deliver' | 'usage' | 'return'>('deliver');
@@ -70,23 +69,16 @@ const BhogaMealScreen: FC<Props> = ({ navigation, route }) => {
   const [selectedMenuItem, setSelectedMenuItem] = useState<string>('');
   const [customQty, setCustomQty] = useState('0');
   const [usageRecords, setUsageRecords] = useState<Record<string, IngredientUsageRecord>>({});
-  const [isInitialLoad, setIsInitialLoad] = useState(true);
 
-  // Refresh data when screen comes into focus (after initial load)
+  // Fires on mount and every time the screen regains focus
   useFocusEffect(
     React.useCallback(() => {
-      if (!isInitialLoad) {
-        loadAllData();
-      }
-      return () => {};
-    }, [isInitialLoad])
+      loadAllData();
+    }, [])
   );
 
   useEffect(() => {
-    loadAllData();
     loadUserId();
-    // Mark initial load complete after data loads
-    setTimeout(() => setIsInitialLoad(false), 1000);
   }, []);
 
   const loadUserId = async () => {
@@ -123,7 +115,6 @@ const BhogaMealScreen: FC<Props> = ({ navigation, route }) => {
 
       // Then load locations and build menu items with usage records
       const locations = await bhogaSheetsService.getStorageLocations();
-      setStorageLocations(locations);
 
       const locationMap = new Map(locations.map(l => [l.ingredientName, l]));
 
@@ -144,35 +135,6 @@ const BhogaMealScreen: FC<Props> = ({ navigation, route }) => {
     } catch (error) {
       console.error('Error loading data:', error);
       Alert.alert('Error', 'Failed to load data.');
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const refreshData = async () => {
-    // Re-fetch usage records and update menu items
-    try {
-      setIsLoading(true);
-      const recordMap = await loadUsageRecords();
-
-      const locationMap = new Map(storageLocations.map(l => [l.ingredientName, l]));
-
-      const itemsWithLocations: MenuItemWithIngredients[] = Object.values(mealData.items).map((item: any) => ({
-        name: item.name,
-        ingredients: item.ingredients.map((ing: any) => {
-          const key = `${item.name}-${ing.name}`;
-          const usageRecord = recordMap[key];
-          return {
-            ...ing,
-            location: locationMap.get(ing.name),
-            usageRecord,
-          };
-        }),
-      }));
-
-      setMenuItems(itemsWithLocations);
-    } catch (error) {
-      console.error('Error refreshing data:', error);
     } finally {
       setIsLoading(false);
     }
@@ -271,19 +233,18 @@ const BhogaMealScreen: FC<Props> = ({ navigation, route }) => {
         userId,
       });
 
-      // Update storage location stock
+      // Take the sent amount out of storage (server applies the delta to the live value)
       if (selectedIngredient.location) {
-        const newStock = Math.max(0, selectedIngredient.location.currentStock - additionalQty);
-        await bhogaSheetsService.updateStorageLocation(
+        await bhogaSheetsService.adjustStorageStock(
           selectedIngredient.name,
           selectedIngredient.location.room,
           selectedIngredient.location.sublocation,
-          newStock,
+          -additionalQty,
           selectedIngredient.location.unit
         );
       }
 
-      await refreshData();
+      await loadAllData();
 
       Alert.alert('Success', `${selectedIngredient.name} sent to kitchen: +${formatQty(additionalQty)} ${selectedIngredient.unit} (Total: ${formatQty(newDeliveredQty)})`);
     } catch (error) {
@@ -324,7 +285,7 @@ const BhogaMealScreen: FC<Props> = ({ navigation, route }) => {
         userId,
       });
 
-      await refreshData();
+      await loadAllData();
 
       Alert.alert('Success', `${selectedIngredient.name} usage recorded: ${formatQty(usedQty)} used, ${formatQty(returnedQty)} leftover`);
     } catch (error) {
@@ -364,21 +325,23 @@ const BhogaMealScreen: FC<Props> = ({ navigation, route }) => {
 
       // Add returned quantity back to storage
       if (selectedIngredient.location) {
-        const newStock = selectedIngredient.location.currentStock + returnedQty;
-        await bhogaSheetsService.updateStorageLocation(
+        await bhogaSheetsService.adjustStorageStock(
           selectedIngredient.name,
           selectedIngredient.location.room,
           selectedIngredient.location.sublocation,
-          newStock,
+          returnedQty,
           selectedIngredient.location.unit
         );
       }
 
-      await refreshData();
+      await loadAllData();
 
+      const efficiency = result.deliveredQty > 0
+        ? `\n\nEfficiency: ${Math.round((result.usedQty / result.deliveredQty) * 100)}%`
+        : '';
       Alert.alert(
         'Success',
-        `${selectedIngredient.name} returned: ${formatQty(returnedQty)} ${selectedIngredient.unit}\n\nEfficiency: ${Math.round((result.usedQty / result.deliveredQty) * 100)}%`
+        `${selectedIngredient.name} returned: ${formatQty(returnedQty)} ${selectedIngredient.unit}${efficiency}`
       );
     } catch (error) {
       console.error('Error returning ingredient:', error);

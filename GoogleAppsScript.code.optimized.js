@@ -1089,26 +1089,99 @@ function bhogaRecordStockTransaction(data) {
   }
 }
 
+// Updates the one Storage Locations row for ingredient+room+sublocation in place,
+// appending it only when it doesn't exist. Columns are found by header name.
+//   op.stock  → set InitialStock and CurrentStock (admin setup / recount)
+//   op.delta  → add to CurrentStock (deliveries out, returns, put-aways)
+//   op.remove → delete the row
+//   op.matchRoom / op.matchSublocation → find the row by its old key (admin edit moved it)
+// Caller must hold the script lock. Returns the row's new CurrentStock (null if removed).
+function bhogaUpsertStorageRow(sheet, op) {
+  const data = sheet.getDataRange().getValues();
+  const headers = data[0];
+  const col = name => {
+    const idx = headers.indexOf(name);
+    if (idx === -1) throw new Error('Storage Locations sheet missing column ' + name);
+    return idx;
+  };
+  const ingIdx = col('Ingredient');
+  const roomIdx = col('Room');
+  const subIdx = col('Sublocation');
+  const initIdx = col('InitialStock');
+  const curIdx = col('CurrentStock');
+  const unitIdx = col('Unit');
+
+  const sublocation = op.sublocation || '';
+  const matchRoom = op.matchRoom !== undefined ? op.matchRoom : op.room;
+  const matchSub = op.matchSublocation !== undefined ? (op.matchSublocation || '') : sublocation;
+
+  // Search from the bottom: the app's readers treat the last row per ingredient as current.
+  let rowIdx = -1;
+  for (let i = data.length - 1; i >= 1; i--) {
+    if (String(data[i][ingIdx]) === String(op.ingredient) &&
+        String(data[i][roomIdx]) === String(matchRoom) &&
+        String(data[i][subIdx]) === String(matchSub)) {
+      rowIdx = i;
+      break;
+    }
+  }
+
+  if (op.remove) {
+    if (rowIdx !== -1) sheet.deleteRow(rowIdx + 1);
+    return null;
+  }
+
+  const isDelta = op.delta !== undefined && op.delta !== null;
+  const current = rowIdx === -1 ? 0 : (parseFloat(data[rowIdx][curIdx]) || 0);
+  const next = Math.max(0, isDelta ? current + Number(op.delta) : Number(op.stock) || 0);
+
+  const row = rowIdx === -1 ? new Array(headers.length).fill('') : data[rowIdx].slice();
+  row[ingIdx] = op.ingredient;
+  row[roomIdx] = op.room;
+  row[subIdx] = sublocation;
+  row[curIdx] = next;
+  if (rowIdx === -1 || !isDelta) row[initIdx] = next;
+  if (op.unit) row[unitIdx] = op.unit;
+
+  if (rowIdx === -1) {
+    sheet.appendRow(row);
+  } else {
+    sheet.getRange(rowIdx + 1, 1, 1, row.length).setValues([row]);
+  }
+  return next;
+}
+
 function bhogaUpdateStorageLocation(data) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    return createResponse('error', null, 'Could not acquire lock. Please try again.');
+  }
+
   try {
     const sheet = getSpreadsheet().getSheetByName('Storage Locations');
     if (!sheet) {
       return createResponse('error', null, 'Storage Locations sheet not found. Run initializeSheet() first.');
     }
 
-    sheet.appendRow([
-      data.ingredientName,
-      data.room,
-      data.sublocation || '',
-      data.stock,
-      data.unit || ''
-    ]);
+    const currentStock = bhogaUpsertStorageRow(sheet, {
+      ingredient: data.ingredientName,
+      room: data.room,
+      sublocation: data.sublocation,
+      unit: data.unit,
+      stock: data.stock,
+      delta: data.delta,
+      remove: data.remove,
+      matchRoom: data.matchRoom,
+      matchSublocation: data.matchSublocation
+    });
 
     invalidateCache('bhoga_storage');
 
-    return createResponse('success', null, 'Storage location updated');
+    return createResponse('success', { currentStock }, data.remove ? 'Storage location removed' : 'Storage location updated');
   } catch (error) {
     return createResponse('error', null, 'Error in bhogaUpdateStorageLocation: ' + error.toString());
+  } finally {
+    lock.releaseLock();
   }
 }
 
@@ -1184,6 +1257,11 @@ function bhogaRecordDelivery(data) {
 }
 
 function bhogaMoveToStorage(data) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    return createResponse('error', null, 'Could not acquire lock. Please try again.');
+  }
+
   try {
     const ss = getSpreadsheet();
 
@@ -1192,14 +1270,14 @@ function bhogaMoveToStorage(data) {
       return createResponse('error', null, 'Storage Locations sheet not found. Run bhogaInitializeSheet() first.');
     }
 
-    const now = new Date().toISOString();
-    storageSheet.appendRow([
-      data.ingredient,
-      data.room,
-      data.sublocation || '',
-      data.quantity,
-      data.unit
-    ]);
+    // Put-away adds to whatever is already on that shelf.
+    bhogaUpsertStorageRow(storageSheet, {
+      ingredient: data.ingredient,
+      room: data.room,
+      sublocation: data.sublocation,
+      unit: data.unit,
+      delta: data.quantity
+    });
 
     const deliveriesSheet = ss.getSheetByName('Deliveries');
     if (!deliveriesSheet) {
@@ -1208,13 +1286,13 @@ function bhogaMoveToStorage(data) {
 
     const deliveryData = deliveriesSheet.getDataRange().getValues();
     const statusIdx = deliveryData[0].indexOf('Status');
-    const timestampIdx = deliveryData[0].indexOf('Timestamp');
     const ingredientIdx = deliveryData[0].indexOf('Ingredient');
 
     for (let i = 1; i < deliveryData.length; i++) {
       if (deliveryData[i][statusIdx] === 'delivered' &&
           String(deliveryData[i][ingredientIdx]) === String(data.ingredient)) {
-        deliveriesSheet.getRange(i + 1, statusIdx + 1, 1, 2).setValues([['stored', now]]);
+        // Only Status: the next column is UserID, which the old 2-cell write clobbered.
+        deliveriesSheet.getRange(i + 1, statusIdx + 1).setValue('stored');
         break;
       }
     }
@@ -1226,6 +1304,8 @@ function bhogaMoveToStorage(data) {
     return createResponse('success', null, 'Item moved to storage');
   } catch (error) {
     return createResponse('error', null, 'Error in bhogaMoveToStorage: ' + error.toString());
+  } finally {
+    lock.releaseLock();
   }
 }
 
