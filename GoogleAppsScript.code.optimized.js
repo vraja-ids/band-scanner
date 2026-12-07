@@ -972,22 +972,37 @@ function bhogaGetStorageLocations() {
   const currentIdx = headers.indexOf('CurrentStock');
   const unitIdx = headers.indexOf('Unit');
 
-  const locations = [];
+  // One entry per ingredient+room+sublocation; older code appended a row per
+  // change, and the bottom row is the current one.
+  const locations = new Map();
   rows.forEach(row => {
     const ingredientName = row[ingredientIdx];
     if (!ingredientName) return;
 
-    locations.push({
+    const stock = bhogaReadStock(row, initialIdx, currentIdx, unitIdx);
+    locations.set([ingredientName, row[roomIdx], row[sublocationIdx]].join('|'), {
       ingredientName,
       room: row[roomIdx],
       sublocation: row[sublocationIdx],
-      initialStock: parseFloat(row[initialIdx]) || 0,
-      currentStock: parseFloat(row[currentIdx]) || 0,
-      unit: row[unitIdx] || ''
+      initialStock: stock.initial,
+      currentStock: stock.current,
+      unit: stock.unit
     });
   });
 
-  return createResponse('success', locations);
+  return createResponse('success', Array.from(locations.values()));
+}
+
+// Rows written before the column fix hold 5 values in the 6 columns: the stock
+// sits in InitialStock and the unit text in CurrentStock. A non-numeric
+// CurrentStock means that shape, so read the stock from InitialStock instead.
+function bhogaReadStock(row, initIdx, curIdx, unitIdx) {
+  const cur = row[curIdx];
+  if (isNaN(parseFloat(cur))) {
+    const stock = parseFloat(row[initIdx]) || 0;
+    return { initial: stock, current: stock, unit: String(cur || row[unitIdx] || '') };
+  }
+  return { initial: parseFloat(row[initIdx]) || 0, current: parseFloat(cur), unit: row[unitIdx] || '' };
 }
 
 function bhogaGetDeliveries() {
@@ -1089,13 +1104,17 @@ function bhogaRecordStockTransaction(data) {
   }
 }
 
-// Updates the one Storage Locations row for ingredient+room+sublocation in place,
+// Updates the Storage Locations row for ingredient+room+sublocation in place,
 // appending it only when it doesn't exist. Columns are found by header name.
-//   op.stock  → set InitialStock and CurrentStock (admin setup / recount)
+//   op.stock  → set InitialStock and CurrentStock (new location)
 //   op.delta  → add to CurrentStock (deliveries out, returns, put-aways)
-//   op.remove → delete the row
-//   op.matchRoom / op.matchSublocation → find the row by its old key (admin edit moved it)
-// Caller must hold the script lock. Returns the row's new CurrentStock (null if removed).
+//   neither   → leave stock alone (admin edit of name/room/sublocation/unit)
+//   op.remove → delete the location
+//   op.matchIngredient / op.matchRoom / op.matchSublocation → the row's key before an admin edit
+// Older code appended a row per change, so a key can have several rows: the bottom
+// one is current; it is kept (and repaired if it has the old column shape) and the
+// rest are deleted. Caller must hold the script lock. Returns the new CurrentStock
+// (null if removed).
 function bhogaUpsertStorageRow(sheet, op) {
   const data = sheet.getDataRange().getValues();
   const headers = data[0];
@@ -1111,44 +1130,62 @@ function bhogaUpsertStorageRow(sheet, op) {
   const curIdx = col('CurrentStock');
   const unitIdx = col('Unit');
 
+  const given = v => v !== undefined && v !== null;
   const sublocation = op.sublocation || '';
-  const matchRoom = op.matchRoom !== undefined ? op.matchRoom : op.room;
-  const matchSub = op.matchSublocation !== undefined ? (op.matchSublocation || '') : sublocation;
+  const fromKey = [
+    given(op.matchIngredient) ? op.matchIngredient : op.ingredient,
+    given(op.matchRoom) ? op.matchRoom : op.room,
+    given(op.matchSublocation) ? op.matchSublocation : sublocation
+  ].map(String).join('|');
+  const toKey = [op.ingredient, op.room, sublocation].map(String).join('|');
+  const keyOf = row => [row[ingIdx], row[roomIdx], row[subIdx]].map(String).join('|');
 
-  // Search from the bottom: the app's readers treat the last row per ingredient as current.
-  let rowIdx = -1;
-  for (let i = data.length - 1; i >= 1; i--) {
-    if (String(data[i][ingIdx]) === String(op.ingredient) &&
-        String(data[i][roomIdx]) === String(matchRoom) &&
-        String(data[i][subIdx]) === String(matchSub)) {
-      rowIdx = i;
-      break;
-    }
+  const matches = [];
+  for (let i = 1; i < data.length; i++) {
+    if (keyOf(data[i]) === fromKey) matches.push(i);
   }
+  // Delete bottom-up so the row numbers still to delete stay valid.
+  const deleteRows = idxs => idxs.slice().reverse().forEach(i => sheet.deleteRow(i + 1));
 
   if (op.remove) {
-    if (rowIdx !== -1) sheet.deleteRow(rowIdx + 1);
+    deleteRows(matches);
     return null;
   }
 
-  const isDelta = op.delta !== undefined && op.delta !== null;
-  const current = rowIdx === -1 ? 0 : (parseFloat(data[rowIdx][curIdx]) || 0);
-  const next = Math.max(0, isDelta ? current + Number(op.delta) : Number(op.stock) || 0);
+  if (fromKey !== toKey && data.some((row, i) => i > 0 && keyOf(row) === toKey)) {
+    throw new Error(op.ingredient + ' already has a location at ' + op.room +
+      (sublocation ? ' / ' + sublocation : '') + '. Edit or delete that one instead.');
+  }
 
-  const row = rowIdx === -1 ? new Array(headers.length).fill('') : data[rowIdx].slice();
+  const keep = matches.length ? matches[matches.length - 1] : -1;
+  const prev = keep === -1
+    ? { initial: 0, current: 0, unit: '' }
+    : bhogaReadStock(data[keep], initIdx, curIdx, unitIdx);
+
+  let initial = prev.initial;
+  let current = prev.current;
+  if (given(op.delta)) {
+    current = Math.max(0, prev.current + Number(op.delta));
+    if (keep === -1) initial = current;
+  } else if (given(op.stock)) {
+    initial = current = Math.max(0, Number(op.stock) || 0);
+  }
+
+  const row = keep === -1 ? new Array(headers.length).fill('') : data[keep].slice();
   row[ingIdx] = op.ingredient;
   row[roomIdx] = op.room;
   row[subIdx] = sublocation;
-  row[curIdx] = next;
-  if (rowIdx === -1 || !isDelta) row[initIdx] = next;
-  if (op.unit) row[unitIdx] = op.unit;
+  row[initIdx] = initial;
+  row[curIdx] = current;
+  row[unitIdx] = op.unit || prev.unit;
 
-  if (rowIdx === -1) {
+  if (keep === -1) {
     sheet.appendRow(row);
   } else {
-    sheet.getRange(rowIdx + 1, 1, 1, row.length).setValues([row]);
+    sheet.getRange(keep + 1, 1, 1, row.length).setValues([row]);
+    deleteRows(matches.slice(0, -1));
   }
-  return next;
+  return current;
 }
 
 function bhogaUpdateStorageLocation(data) {
@@ -1171,6 +1208,7 @@ function bhogaUpdateStorageLocation(data) {
       stock: data.stock,
       delta: data.delta,
       remove: data.remove,
+      matchIngredient: data.matchIngredient,
       matchRoom: data.matchRoom,
       matchSublocation: data.matchSublocation
     });

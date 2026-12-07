@@ -227,15 +227,15 @@ class BhogaSheetsServiceClass {
     }
   }
 
-  // Sets the stock of a location (admin setup / recount). Pass `previous` when an edit
-  // changed the room or sublocation, so the existing row is moved instead of duplicated.
+  // Creates a location with `stock`, or edits one: pass `previous` (its key as loaded) and
+  // leave `stock` undefined so the live stock is kept while name/room/sublocation/unit change.
   async updateStorageLocation(
     ingredientName: string,
     room: string,
     sublocation: string,
-    stock: number,
+    stock: number | undefined,
     unit: string,
-    previous?: { room: string; sublocation: string }
+    previous?: { ingredientName: string; room: string; sublocation: string }
   ): Promise<void> {
     const response = await callScript('bhogaUpdateStorageLocation', {
       ingredientName,
@@ -243,6 +243,7 @@ class BhogaSheetsServiceClass {
       sublocation,
       stock,
       unit,
+      matchIngredient: previous?.ingredientName,
       matchRoom: previous?.room,
       matchSublocation: previous?.sublocation,
     });

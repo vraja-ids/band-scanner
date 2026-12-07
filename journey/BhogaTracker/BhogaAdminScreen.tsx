@@ -26,8 +26,8 @@ interface Props {
 
 interface EditableLocation extends StorageLocation {
   isNew?: boolean;
-  // Room/sublocation as loaded, so a moved location updates its row instead of duplicating it
-  original?: { room: string; sublocation: string };
+  // Key as loaded, so an edited location updates its row instead of duplicating it
+  original?: { ingredientName: string; room: string; sublocation: string };
 }
 
 const SUBLOCATION_OPTIONS = [
@@ -199,7 +199,8 @@ const BhogaAdminScreen: FC<Props> = ({ navigation }) => {
         editingLocation.ingredientName,
         editingLocation.room,
         editingLocation.sublocation,
-        editingLocation.initialStock,
+        // Stock is only entered when creating; edits keep the live stock
+        editingLocation.isNew ? editingLocation.initialStock : undefined,
         editingLocation.unit,
         editingLocation.original
       );
@@ -210,7 +211,7 @@ const BhogaAdminScreen: FC<Props> = ({ navigation }) => {
       await loadData();
     } catch (error) {
       console.error('Error saving:', error);
-      Alert.alert('Error', 'Failed to save. Please try again.');
+      Alert.alert('Error', error instanceof Error ? error.message : 'Failed to save. Please try again.');
     } finally {
       setIsLoading(false);
     }
@@ -258,7 +259,11 @@ const BhogaAdminScreen: FC<Props> = ({ navigation }) => {
   const handleEdit = (location: EditableLocation) => {
     setEditingLocation({
       ...location,
-      original: { room: location.room, sublocation: location.sublocation },
+      original: {
+        ingredientName: location.ingredientName,
+        room: location.room,
+        sublocation: location.sublocation,
+      },
     });
   };
 

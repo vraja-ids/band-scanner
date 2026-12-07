@@ -76,12 +76,43 @@ assert.strictEqual(read().length, 1);
 // ...and marks the delivery stored without clobbering UserID.
 assert.deepStrictEqual(deliveries.rows[1].slice(6), ['stored', 'user-1']);
 
-// Admin edit that moves a location updates the old row instead of duplicating it.
-update({ ingredientName: 'Rice', room: 'Cold Room', sublocation: '', stock: 25, unit: 'kg', matchRoom: 'Pantry', matchSublocation: 'Shelf A' });
-assert.deepStrictEqual(read().map(l => `${l.room}|${l.sublocation}|${l.currentStock}`), ['Cold Room||25']);
+// Admin edit (no stock sent) moves the row and keeps live stock: Current stays 10 (not reset to Initial 15).
+update({ ingredientName: 'Rice', room: 'Pantry', sublocation: 'Shelf A', delta: -15, unit: 'kg' });
+update({ ingredientName: 'Rice', room: 'Cold Room', sublocation: '', unit: 'kg', matchIngredient: 'Rice', matchRoom: 'Pantry', matchSublocation: 'Shelf A' });
+assert.deepStrictEqual(read().map(l => `${l.room}|${l.sublocation}|${l.initialStock}|${l.currentStock}`), ['Cold Room||15|10']);
 
-// Delete removes the row.
-update({ ingredientName: 'Rice', room: 'Cold Room', sublocation: '', remove: true });
+// Renaming the ingredient updates the same row instead of adding a second one.
+update({ ingredientName: 'Basmati Rice', room: 'Cold Room', sublocation: '', unit: 'kg', matchIngredient: 'Rice', matchRoom: 'Cold Room', matchSublocation: '' });
+assert.deepStrictEqual(read().map(l => `${l.ingredientName}|${l.currentStock}`), ['Basmati Rice|10']);
+
+// Moving onto a location that already exists is refused (no duplicate key).
+update({ ingredientName: 'Basmati Rice', room: 'Pantry', sublocation: '', stock: 3, unit: 'kg' });
+const clash = ctx.bhogaUpdateStorageLocation({ ingredientName: 'Basmati Rice', room: 'Pantry', sublocation: '', unit: 'kg', matchRoom: 'Cold Room', matchSublocation: '' });
+assert.strictEqual(clash.status, 'error');
+assert.strictEqual(read().length, 2);
+
+// Delete removes the location.
+update({ ingredientName: 'Basmati Rice', room: 'Pantry', sublocation: '', remove: true });
+update({ ingredientName: 'Basmati Rice', room: 'Cold Room', sublocation: '', remove: true });
 assert.deepStrictEqual(read(), []);
+
+// Rows left by the old code: 5 values in 6 columns (stock in InitialStock, unit in CurrentStock),
+// and one appended row per change.
+storage.rows.push(['Dal', 'Pantry', '', 8, 'kg']);
+storage.rows.push(['Ghee', 'Pantry', '', 9, 'kg'], ['Ghee', 'Pantry', '', 4, 'kg']);
+assert.deepStrictEqual(read().map(l => `${l.ingredientName}|${l.currentStock}|${l.unit}`), ['Dal|8|kg', 'Ghee|4|kg']);
+
+// A change starts from the real stock and rewrites the row in the right shape.
+update({ ingredientName: 'Dal', room: 'Pantry', sublocation: '', delta: -3 });
+assert.deepStrictEqual(storage.rows.find(r => r[0] === 'Dal'), ['Dal', 'Pantry', '', 8, 5, 'kg']);
+
+// Updating a duplicated key keeps the current (bottom) row and drops the stale ones.
+update({ ingredientName: 'Ghee', room: 'Pantry', sublocation: '', delta: 1 });
+assert.deepStrictEqual(storage.rows.filter(r => r[0] === 'Ghee'), [['Ghee', 'Pantry', '', 4, 5, 'kg']]);
+
+// Delete removes every row of the key, so no stale duplicate resurfaces.
+storage.rows.push(['Ghee', 'Pantry', '', 7, 'kg']);
+update({ ingredientName: 'Ghee', room: 'Pantry', sublocation: '', remove: true });
+assert.deepStrictEqual(read().map(l => l.ingredientName), ['Dal']);
 
 console.log('bhoga storage checks passed');
