@@ -26,6 +26,8 @@ interface Props {
 
 interface EditableLocation extends StorageLocation {
   isNew?: boolean;
+  // Key as loaded, so an edited location updates its row instead of duplicating it
+  original?: { ingredientName: string; room: string; sublocation: string };
 }
 
 const SUBLOCATION_OPTIONS = [
@@ -197,8 +199,10 @@ const BhogaAdminScreen: FC<Props> = ({ navigation }) => {
         editingLocation.ingredientName,
         editingLocation.room,
         editingLocation.sublocation,
-        editingLocation.initialStock,
-        editingLocation.unit
+        // Stock is only entered when creating; edits keep the live stock
+        editingLocation.isNew ? editingLocation.initialStock : undefined,
+        editingLocation.unit,
+        editingLocation.original
       );
 
       Alert.alert('Success', 'Storage location updated');
@@ -207,7 +211,7 @@ const BhogaAdminScreen: FC<Props> = ({ navigation }) => {
       await loadData();
     } catch (error) {
       console.error('Error saving:', error);
-      Alert.alert('Error', 'Failed to save. Please try again.');
+      Alert.alert('Error', error instanceof Error ? error.message : 'Failed to save. Please try again.');
     } finally {
       setIsLoading(false);
     }
@@ -253,7 +257,14 @@ const BhogaAdminScreen: FC<Props> = ({ navigation }) => {
   };
 
   const handleEdit = (location: EditableLocation) => {
-    setEditingLocation({ ...location });
+    setEditingLocation({
+      ...location,
+      original: {
+        ingredientName: location.ingredientName,
+        room: location.room,
+        sublocation: location.sublocation,
+      },
+    });
   };
 
   const handleDelete = async (location: EditableLocation) => {
@@ -267,13 +278,10 @@ const BhogaAdminScreen: FC<Props> = ({ navigation }) => {
           style: 'destructive',
           onPress: async () => {
             try {
-              // For now, we'll set stock to 0 as a soft delete
-              await bhogaSheetsService.updateStorageLocation(
+              await bhogaSheetsService.removeStorageLocation(
                 location.ingredientName,
                 location.room,
-                location.sublocation,
-                0,
-                location.unit
+                location.sublocation
               );
               await loadData();
             } catch (error) {

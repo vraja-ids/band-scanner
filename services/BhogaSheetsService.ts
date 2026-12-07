@@ -162,10 +162,14 @@ async function callScript<T = any>(
 }
 
 // Helper to call Apps Script via GET
-async function callScriptGet<T = any>(operation: string): Promise<AppsScriptResponse<T>> {
+async function callScriptGet<T = any>(
+  operation: string,
+  params: Record<string, string> = {}
+): Promise<AppsScriptResponse<T>> {
   try {
     const url = new URL(GOOGLE_APPS_SCRIPT_URL);
     url.searchParams.append('operation', operation);
+    Object.entries(params).forEach(([key, value]) => url.searchParams.append(key, value));
 
     const response = await fetch(url.toString(), {
       method: 'GET',
@@ -223,12 +227,15 @@ class BhogaSheetsServiceClass {
     }
   }
 
+  // Creates a location with `stock`, or edits one: pass `previous` (its key as loaded) and
+  // leave `stock` undefined so the live stock is kept while name/room/sublocation/unit change.
   async updateStorageLocation(
     ingredientName: string,
     room: string,
     sublocation: string,
-    stock: number,
-    unit: string
+    stock: number | undefined,
+    unit: string,
+    previous?: { ingredientName: string; room: string; sublocation: string }
   ): Promise<void> {
     const response = await callScript('bhogaUpdateStorageLocation', {
       ingredientName,
@@ -236,9 +243,45 @@ class BhogaSheetsServiceClass {
       sublocation,
       stock,
       unit,
+      matchIngredient: previous?.ingredientName,
+      matchRoom: previous?.room,
+      matchSublocation: previous?.sublocation,
     });
     if (response.status === 'error') {
       throw new Error(response.message || 'Failed to update storage location');
+    }
+  }
+
+  // Adds `delta` (negative to take out) to a location's current stock on the server,
+  // so concurrent users never overwrite each other's changes.
+  async adjustStorageStock(
+    ingredientName: string,
+    room: string,
+    sublocation: string,
+    delta: number,
+    unit: string
+  ): Promise<void> {
+    const response = await callScript('bhogaUpdateStorageLocation', {
+      ingredientName,
+      room,
+      sublocation,
+      delta,
+      unit,
+    });
+    if (response.status === 'error') {
+      throw new Error(response.message || 'Failed to adjust storage stock');
+    }
+  }
+
+  async removeStorageLocation(ingredientName: string, room: string, sublocation: string): Promise<void> {
+    const response = await callScript('bhogaUpdateStorageLocation', {
+      ingredientName,
+      room,
+      sublocation,
+      remove: true,
+    });
+    if (response.status === 'error') {
+      throw new Error(response.message || 'Failed to remove storage location');
     }
   }
 
@@ -282,6 +325,7 @@ class BhogaSheetsServiceClass {
   }
 
   async moveToStorage(item: {
+    timestamp: string; // identifies which delivery is being put away
     ingredient: string;
     room: string;
     sublocation: string;
@@ -349,31 +393,21 @@ class BhogaSheetsServiceClass {
   }
 
   async getIngredientUsage(mealId: string): Promise<IngredientUsageRecord[]> {
-    const url = new URL(GOOGLE_APPS_SCRIPT_URL);
-    url.searchParams.append('operation', 'bhogaGetIngredientUsage');
-    url.searchParams.append('mealId', mealId);
-
-    const response = await fetch(url.toString(), { method: 'GET' });
-    const result: AppsScriptResponse<IngredientUsageRecord[]> = await response.json();
-
-    if (result.status === 'error') {
-      throw new Error(result.message || 'Failed to fetch ingredient usage');
+    const response = await callScriptGet<IngredientUsageRecord[]>('bhogaGetIngredientUsage', { mealId });
+    if (response.status === 'error') {
+      throw new Error(response.message || 'Failed to fetch ingredient usage');
     }
-    return result.data || [];
+    return response.data || [];
   }
 
   async getIngredientUsageByIngredient(ingredientName: string): Promise<IngredientUsageRecord[]> {
-    const url = new URL(GOOGLE_APPS_SCRIPT_URL);
-    url.searchParams.append('operation', 'bhogaGetIngredientUsageByIngredient');
-    url.searchParams.append('ingredient', ingredientName);
-
-    const response = await fetch(url.toString(), { method: 'GET' });
-    const result: AppsScriptResponse<IngredientUsageRecord[]> = await response.json();
-
-    if (result.status === 'error') {
-      throw new Error(result.message || 'Failed to fetch ingredient usage by ingredient');
+    const response = await callScriptGet<IngredientUsageRecord[]>('bhogaGetIngredientUsageByIngredient', {
+      ingredient: ingredientName,
+    });
+    if (response.status === 'error') {
+      throw new Error(response.message || 'Failed to fetch ingredient usage by ingredient');
     }
-    return result.data || [];
+    return response.data || [];
   }
 }
 

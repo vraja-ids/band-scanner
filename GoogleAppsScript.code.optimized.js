@@ -972,22 +972,37 @@ function bhogaGetStorageLocations() {
   const currentIdx = headers.indexOf('CurrentStock');
   const unitIdx = headers.indexOf('Unit');
 
-  const locations = [];
+  // One entry per ingredient+room+sublocation; older code appended a row per
+  // change, and the bottom row is the current one.
+  const locations = new Map();
   rows.forEach(row => {
     const ingredientName = row[ingredientIdx];
     if (!ingredientName) return;
 
-    locations.push({
+    const stock = bhogaReadStock(row, initialIdx, currentIdx, unitIdx);
+    locations.set([ingredientName, row[roomIdx], row[sublocationIdx]].join('|'), {
       ingredientName,
       room: row[roomIdx],
       sublocation: row[sublocationIdx],
-      initialStock: parseFloat(row[initialIdx]) || 0,
-      currentStock: parseFloat(row[currentIdx]) || 0,
-      unit: row[unitIdx] || ''
+      initialStock: stock.initial,
+      currentStock: stock.current,
+      unit: stock.unit
     });
   });
 
-  return createResponse('success', locations);
+  return createResponse('success', Array.from(locations.values()));
+}
+
+// Rows written before the column fix hold 5 values in the 6 columns: the stock
+// sits in InitialStock and the unit text in CurrentStock. A non-numeric
+// CurrentStock means that shape, so read the stock from InitialStock instead.
+function bhogaReadStock(row, initIdx, curIdx, unitIdx) {
+  const cur = row[curIdx];
+  if (isNaN(parseFloat(cur))) {
+    const stock = parseFloat(row[initIdx]) || 0;
+    return { initial: stock, current: stock, unit: String(cur || row[unitIdx] || '') };
+  }
+  return { initial: parseFloat(row[initIdx]) || 0, current: parseFloat(cur), unit: row[unitIdx] || '' };
 }
 
 function bhogaGetDeliveries() {
@@ -1089,26 +1104,127 @@ function bhogaRecordStockTransaction(data) {
   }
 }
 
+// Updates the Storage Locations row for ingredient+room+sublocation in place,
+// appending it only when it doesn't exist. Columns are found by header name.
+//   op.stock  → set InitialStock and CurrentStock (new location)
+//   op.delta  → add to CurrentStock (deliveries out, returns, put-aways)
+//   neither   → leave stock alone (admin edit of name/room/sublocation/unit)
+//   op.remove → delete the location
+//   op.matchIngredient / op.matchRoom / op.matchSublocation → the row's key before an admin edit
+// Older code appended a row per change, so a key can have several rows: the bottom
+// one is current; it is kept (and repaired if it has the old column shape) and the
+// rest are deleted. Caller must hold the script lock. Returns the new CurrentStock
+// (null if removed).
+function bhogaUpsertStorageRow(sheet, op) {
+  const data = sheet.getDataRange().getValues();
+  const headers = data[0];
+  const col = name => {
+    const idx = headers.indexOf(name);
+    if (idx === -1) throw new Error('Storage Locations sheet missing column ' + name);
+    return idx;
+  };
+  const ingIdx = col('Ingredient');
+  const roomIdx = col('Room');
+  const subIdx = col('Sublocation');
+  const initIdx = col('InitialStock');
+  const curIdx = col('CurrentStock');
+  const unitIdx = col('Unit');
+
+  const given = v => v !== undefined && v !== null;
+  ['delta', 'stock'].forEach(name => {
+    if (given(op[name]) && !isFinite(Number(op[name]))) {
+      throw new Error(name + ' must be a number, got ' + op[name]);
+    }
+  });
+  const sublocation = op.sublocation || '';
+  const fromKey = [
+    given(op.matchIngredient) ? op.matchIngredient : op.ingredient,
+    given(op.matchRoom) ? op.matchRoom : op.room,
+    given(op.matchSublocation) ? op.matchSublocation : sublocation
+  ].map(String).join('|');
+  const toKey = [op.ingredient, op.room, sublocation].map(String).join('|');
+  const keyOf = row => [row[ingIdx], row[roomIdx], row[subIdx]].map(String).join('|');
+
+  const matches = [];
+  for (let i = 1; i < data.length; i++) {
+    if (keyOf(data[i]) === fromKey) matches.push(i);
+  }
+  // Delete bottom-up so the row numbers still to delete stay valid.
+  const deleteRows = idxs => idxs.slice().reverse().forEach(i => sheet.deleteRow(i + 1));
+
+  if (op.remove) {
+    deleteRows(matches);
+    return null;
+  }
+
+  if (fromKey !== toKey && data.some((row, i) => i > 0 && keyOf(row) === toKey)) {
+    throw new Error(op.ingredient + ' already has a location at ' + op.room +
+      (sublocation ? ' / ' + sublocation : '') + '. Edit or delete that one instead.');
+  }
+
+  const keep = matches.length ? matches[matches.length - 1] : -1;
+  const prev = keep === -1
+    ? { initial: 0, current: 0, unit: '' }
+    : bhogaReadStock(data[keep], initIdx, curIdx, unitIdx);
+
+  let initial = prev.initial;
+  let current = prev.current;
+  if (given(op.delta)) {
+    current = Math.max(0, prev.current + Number(op.delta));
+    if (keep === -1) initial = current;
+  } else if (given(op.stock)) {
+    initial = current = Math.max(0, Number(op.stock) || 0);
+  }
+
+  const row = keep === -1 ? new Array(headers.length).fill('') : data[keep].slice();
+  row[ingIdx] = op.ingredient;
+  row[roomIdx] = op.room;
+  row[subIdx] = sublocation;
+  row[initIdx] = initial;
+  row[curIdx] = current;
+  row[unitIdx] = op.unit || prev.unit;
+
+  if (keep === -1) {
+    sheet.appendRow(row);
+  } else {
+    sheet.getRange(keep + 1, 1, 1, row.length).setValues([row]);
+    deleteRows(matches.slice(0, -1));
+  }
+  return current;
+}
+
 function bhogaUpdateStorageLocation(data) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    return createResponse('error', null, 'Could not acquire lock. Please try again.');
+  }
+
   try {
     const sheet = getSpreadsheet().getSheetByName('Storage Locations');
     if (!sheet) {
       return createResponse('error', null, 'Storage Locations sheet not found. Run initializeSheet() first.');
     }
 
-    sheet.appendRow([
-      data.ingredientName,
-      data.room,
-      data.sublocation || '',
-      data.stock,
-      data.unit || ''
-    ]);
+    const currentStock = bhogaUpsertStorageRow(sheet, {
+      ingredient: data.ingredientName,
+      room: data.room,
+      sublocation: data.sublocation,
+      unit: data.unit,
+      stock: data.stock,
+      delta: data.delta,
+      remove: data.remove,
+      matchIngredient: data.matchIngredient,
+      matchRoom: data.matchRoom,
+      matchSublocation: data.matchSublocation
+    });
 
     invalidateCache('bhoga_storage');
 
-    return createResponse('success', null, 'Storage location updated');
+    return createResponse('success', { currentStock }, data.remove ? 'Storage location removed' : 'Storage location updated');
   } catch (error) {
     return createResponse('error', null, 'Error in bhogaUpdateStorageLocation: ' + error.toString());
+  } finally {
+    lock.releaseLock();
   }
 }
 
@@ -1184,40 +1300,58 @@ function bhogaRecordDelivery(data) {
 }
 
 function bhogaMoveToStorage(data) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    return createResponse('error', null, 'Could not acquire lock. Please try again.');
+  }
+
   try {
     const ss = getSpreadsheet();
 
+    const quantity = Number(data.quantity);
+    if (data.quantity === null || data.quantity === '' || !isFinite(quantity) || quantity <= 0) {
+      return createResponse('error', null, 'Quantity must be a number greater than 0.');
+    }
+
     const storageSheet = ss.getSheetByName('Storage Locations');
-    if (!storageSheet) {
-      return createResponse('error', null, 'Storage Locations sheet not found. Run bhogaInitializeSheet() first.');
-    }
-
-    const now = new Date().toISOString();
-    storageSheet.appendRow([
-      data.ingredient,
-      data.room,
-      data.sublocation || '',
-      data.quantity,
-      data.unit
-    ]);
-
     const deliveriesSheet = ss.getSheetByName('Deliveries');
-    if (!deliveriesSheet) {
-      return createResponse('error', null, 'Deliveries sheet not found.');
+    if (!storageSheet || !deliveriesSheet) {
+      return createResponse('error', null, 'Storage Locations / Deliveries sheet not found. Run bhogaInitializeSheet() first.');
     }
 
+    // Find the delivery before writing anything: a retry of a move that already
+    // succeeded finds no 'delivered' row and is refused instead of adding stock twice.
     const deliveryData = deliveriesSheet.getDataRange().getValues();
     const statusIdx = deliveryData[0].indexOf('Status');
-    const timestampIdx = deliveryData[0].indexOf('Timestamp');
     const ingredientIdx = deliveryData[0].indexOf('Ingredient');
+    const timestampIdx = deliveryData[0].indexOf('Timestamp');
+    // The app sends the delivery's timestamp; Sheets may hold it as a Date, so compare instants.
+    const sameTime = cell => data.timestamp === undefined ||
+      Math.abs(new Date(cell).getTime() - new Date(data.timestamp).getTime()) < 1000;
 
+    let deliveryRow = -1;
     for (let i = 1; i < deliveryData.length; i++) {
       if (deliveryData[i][statusIdx] === 'delivered' &&
-          String(deliveryData[i][ingredientIdx]) === String(data.ingredient)) {
-        deliveriesSheet.getRange(i + 1, statusIdx + 1, 1, 2).setValues([['stored', now]]);
+          String(deliveryData[i][ingredientIdx]) === String(data.ingredient) &&
+          sameTime(deliveryData[i][timestampIdx])) {
+        deliveryRow = i;
         break;
       }
     }
+    if (deliveryRow === -1) {
+      return createResponse('error', null, 'This delivery is not waiting to be stored (already moved?). Refresh and try again.');
+    }
+
+    // Put-away adds to whatever is already on that shelf.
+    bhogaUpsertStorageRow(storageSheet, {
+      ingredient: data.ingredient,
+      room: data.room,
+      sublocation: data.sublocation,
+      unit: data.unit,
+      delta: quantity
+    });
+    // Only Status: the next column is UserID, which the old 2-cell write clobbered.
+    deliveriesSheet.getRange(deliveryRow + 1, statusIdx + 1).setValue('stored');
 
     invalidateCache('bhoga_storage');
     invalidateCache('bhoga_deliveries');
@@ -1226,6 +1360,8 @@ function bhogaMoveToStorage(data) {
     return createResponse('success', null, 'Item moved to storage');
   } catch (error) {
     return createResponse('error', null, 'Error in bhogaMoveToStorage: ' + error.toString());
+  } finally {
+    lock.releaseLock();
   }
 }
 
